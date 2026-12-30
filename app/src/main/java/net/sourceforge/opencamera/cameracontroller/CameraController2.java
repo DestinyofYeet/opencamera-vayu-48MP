@@ -9181,74 +9181,79 @@ public class CameraController2 extends CameraController {
                 break;
         }
         final int threshold = Math.max(4, Math.min(40, (median*5+2)/4));
+        // in good light (e.g., ISO ~150 gives a median of about 3) the luma filter changes almost nothing, so skip it
+        // to save its cost (~1.5s); the cheap chroma filter still runs
+        final boolean skip_luma = threshold <= 6;
 
-        // luma: sigma filter over 13 taps (a 3x3 grid with spacing 2 plus the 4 direct neighbours, covering a 5x5
-        // window at about half the cost); rows are handed out in blocks so that fast and slow cores share the work
-        final byte [] y_out = new byte[width*height];
-        final int [] tap_dy = {-2,-2,-2, 0, 0, 2, 2, 2, -1, 1, 0, 0};
-        final int [] tap_dx = {-2, 0, 2,-2, 2,-2, 0, 2,  0, 0,-1, 1};
-        final int n_taps = tap_dy.length; // plus the centre pixel
-        final int block_rows = 32;
-        final java.util.concurrent.atomic.AtomicInteger next_block = new java.util.concurrent.atomic.AtomicInteger(0);
-        int n_threads = Math.max(1, Runtime.getRuntime().availableProcessors());
-        Thread [] threads = new Thread[n_threads];
-        for(int t=0;t<n_threads;t++) {
-            threads[t] = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    int [] row_offset = new int[n_taps];
-                    int block;
-                    while( (block = next_block.getAndIncrement())*block_rows < height ) {
-                        int r0 = block*block_rows;
-                        int r1 = Math.min(height, r0 + block_rows);
-                        for(int r=r0;r<r1;r++) {
-                            int o = r*width;
-                            for(int k=0;k<n_taps;k++)
-                                row_offset[k] = Math.min(height-1, Math.max(0, r+tap_dy[k]))*width;
-                            for(int c=0;c<width;c++) {
-                                int centre = nv21[o+c]&0xFF;
-                                int sum = centre, n = 1;
-                                if( c >= 2 && c < width-2 ) {
-                                    for(int k=0;k<n_taps;k++) {
-                                        int v = nv21[row_offset[k]+c+tap_dx[k]]&0xFF;
-                                        int d = v - centre;
-                                        if( d <= threshold && d >= -threshold ) {
-                                            sum += v;
-                                            n++;
+        boolean interrupted = false;
+        if( !skip_luma ) {
+            // luma: sigma filter over 13 taps (a 3x3 grid with spacing 2 plus the 4 direct neighbours, covering a 5x5
+            // window at about half the cost); rows are handed out in blocks so that fast and slow cores share the work
+            final byte [] y_out = new byte[width*height];
+            final int [] tap_dy = {-2,-2,-2, 0, 0, 2, 2, 2, -1, 1, 0, 0};
+            final int [] tap_dx = {-2, 0, 2,-2, 2,-2, 0, 2,  0, 0,-1, 1};
+            final int n_taps = tap_dy.length; // plus the centre pixel
+            final int block_rows = 32;
+            final java.util.concurrent.atomic.AtomicInteger next_block = new java.util.concurrent.atomic.AtomicInteger(0);
+            int n_threads = Math.max(1, Runtime.getRuntime().availableProcessors());
+            Thread [] threads = new Thread[n_threads];
+            for(int t=0;t<n_threads;t++) {
+                threads[t] = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        int [] row_offset = new int[n_taps];
+                        int block;
+                        while( (block = next_block.getAndIncrement())*block_rows < height ) {
+                            int r0 = block*block_rows;
+                            int r1 = Math.min(height, r0 + block_rows);
+                            for(int r=r0;r<r1;r++) {
+                                int o = r*width;
+                                for(int k=0;k<n_taps;k++)
+                                    row_offset[k] = Math.min(height-1, Math.max(0, r+tap_dy[k]))*width;
+                                for(int c=0;c<width;c++) {
+                                    int centre = nv21[o+c]&0xFF;
+                                    int sum = centre, n = 1;
+                                    if( c >= 2 && c < width-2 ) {
+                                        for(int k=0;k<n_taps;k++) {
+                                            int v = nv21[row_offset[k]+c+tap_dx[k]]&0xFF;
+                                            int d = v - centre;
+                                            if( d <= threshold && d >= -threshold ) {
+                                                sum += v;
+                                                n++;
+                                            }
                                         }
                                     }
-                                }
-                                else {
-                                    for(int k=0;k<n_taps;k++) {
-                                        int v = nv21[row_offset[k]+Math.min(width-1, Math.max(0, c+tap_dx[k]))]&0xFF;
-                                        int d = v - centre;
-                                        if( d <= threshold && d >= -threshold ) {
-                                            sum += v;
-                                            n++;
+                                    else {
+                                        for(int k=0;k<n_taps;k++) {
+                                            int v = nv21[row_offset[k]+Math.min(width-1, Math.max(0, c+tap_dx[k]))]&0xFF;
+                                            int d = v - centre;
+                                            if( d <= threshold && d >= -threshold ) {
+                                                sum += v;
+                                                n++;
+                                            }
                                         }
                                     }
+                                    y_out[o+c] = (byte)((sum + n/2)/n);
                                 }
-                                y_out[o+c] = (byte)((sum + n/2)/n);
                             }
                         }
                     }
-                }
-            });
-            threads[t].start();
-        }
-        boolean interrupted = false;
-        for(Thread thread : threads) {
-            while( true ) {
-                try {
-                    thread.join();
-                    break;
-                }
-                catch(InterruptedException e) {
-                    interrupted = true; // keep waiting, y_out must be complete
+                });
+                threads[t].start();
+            }
+            for(Thread thread : threads) {
+                while( true ) {
+                    try {
+                        thread.join();
+                        break;
+                    }
+                    catch(InterruptedException e) {
+                        interrupted = true; // keep waiting, y_out must be complete
+                    }
                 }
             }
+            System.arraycopy(y_out, 0, nv21, 0, width*height);
         }
-        System.arraycopy(y_out, 0, nv21, 0, width*height);
         long time_luma = System.currentTimeMillis();
 
         // chroma: two passes of a separable box blur (radius 3 at chroma resolution) on each of V and U,
@@ -9287,7 +9292,7 @@ public class CameraController2 extends CameraController {
         }
         if( interrupted )
             Thread.currentThread().interrupt();
-        Log.d(TAG, "QCFA: denoise luma " + (time_luma - time_start) + " ms, chroma " + (System.currentTimeMillis() - time_luma) + " ms");
+        Log.d(TAG, "QCFA: denoise luma " + (skip_luma ? "skipped (low noise)" : (time_luma - time_start) + " ms") + ", chroma " + (System.currentTimeMillis() - time_luma) + " ms");
         return threshold;
     }
 

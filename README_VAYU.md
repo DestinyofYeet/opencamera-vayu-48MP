@@ -33,11 +33,11 @@ The HAL hands over an almost unprocessed image in this mode (MIUI does the rest 
 algorithm engine). So the app:
 
 - swaps the chroma planes, which the HAL reports the wrong way round in this mode,
-- removes noise: a sigma filter on luma whose threshold is estimated from the image, plus a chroma
-  box blur,
+- removes noise: a sigma filter on luma whose threshold is estimated from the image (skipped
+  when the noise is low, e.g. in good light), plus a chroma box blur,
 - encodes to JPEG and writes full Exif data.
 
-All of this runs on a background thread and takes about 2.5 s per photo.
+All of this runs on a background thread and takes about 2.5 s per photo (about 1 s in good light).
 
 ## Changes compared with upstream
 
