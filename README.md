@@ -1,6 +1,6 @@
 # Open Camera 48MP for the Poco X3 Pro (vayu)
 
-A fork of [Open Camera](https://opencamera.org.uk/) (upstream: https://git.code.sf.net/p/opencamera/code)
+A vibecoded fork of [Open Camera](https://opencamera.org.uk/) (upstream: https://git.code.sf.net/p/opencamera/code)
 that adds full-resolution 8000x6000 ("48 MP") photos from the Sony IMX582 Quad-CFA main camera
 on the Poco X3 Pro, tested on LineageOS 22.2.
 
