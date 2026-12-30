@@ -289,6 +289,19 @@ public class CameraController2 extends CameraController {
     private int preview_height;
     
     private int picture_width;
+    // Quad-CFA full-resolution ("48MP") support for Xiaomi/Qualcomm devices such as the Poco X3 Pro (vayu).
+    // The HAL only exposes this via Xiaomi's vendor session operation mode ALGO_UP_QCFA, with MIUI Camera's
+    // stream layout: preview + full-size YUV + binning-size YUV; the still request targets only the full-size
+    // YUV and sets xiaomi.remosaic.enabled. The app must also be listed in persist.vendor.camera.privapp.list,
+    // otherwise the unadvertised full-size YUV stream is rounded down by the camera framework.
+    private static final int QCFA_SESSION_OPERATION_MODE = 36865; // Xiaomi SESSION_OPERATION_MODE_ALGO_UP_QCFA
+    private android.util.Size qcfa_full_size; // full-resolution QCFA size, or null if not supported
+    private boolean qcfa_active; // whether the current picture image reader is the QCFA full-resolution YUV reader
+    private ImageReader imageReaderQcfaBinning; // binning-size YUV output required by the QCFA usecase (never a capture target)
+    private float qcfa_focal_length; // for Exif, 0 if unknown
+    // QCFA images are processed one at a time, in order, on this thread
+    private final java.util.concurrent.ExecutorService qcfa_executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private volatile int qcfa_release_generation; // incremented by release(), to detect results arriving for a released controller
     private int picture_height;
     
     private static final int STATE_NORMAL = 0;
@@ -649,10 +662,6 @@ public class CameraController2 extends CameraController {
                 return;
             }
 
-            List<byte []> single_burst_complete_images = null;
-            boolean call_takePhotoPartial = false;
-            boolean call_takePhotoCompleted = false;
-
             Image image = reader.acquireNextImage();
             if( image == null ) {
                 // can happen if camera closed whilst taking photo - this happens in testTakePhotoAutoFocusReleaseDuringPhoto() on Pixel 6 Pro
@@ -661,12 +670,121 @@ public class CameraController2 extends CameraController {
             }
             if( MyDebug.LOG )
                 Log.d(TAG, "image timestamp: " + image.getTimestamp());
+            if( image.getFormat() == ImageFormat.YUV_420_888 ) {
+                // QCFA full-resolution image: copy the data out (so the camera buffer is returned straight away),
+                // then do the slow processing (denoise, JPEG, Exif) on a background thread, so that the UI and preview
+                // stay responsive; the resulting JPEG is passed back to the UI thread and handled as usual
+                final long time_s = System.currentTimeMillis();
+                final int width = image.getWidth();
+                final int height = image.getHeight();
+                final byte [] nv21;
+                try {
+                    nv21 = yuv420ToNv21(image);
+                }
+                catch(OutOfMemoryError e) {
+                    Log.e(TAG, "QCFA: out of memory copying the image", e);
+                    onQcfaJpegReady(null, qcfa_release_generation, picture_cb); // standard error path
+                    return;
+                }
+                finally {
+                    image.close();
+                }
+                final QcfaParams params = new QcfaParams();
+                params.timestamp_ms = time_s;
+                params.jpeg_quality = camera_settings.jpeg_quality;
+                params.rotation = camera_settings.rotation;
+                params.has_exposure_time = capture_result_has_exposure_time;
+                params.exposure_time = capture_result_exposure_time;
+                params.has_iso = capture_result_has_iso;
+                params.iso = capture_result_iso;
+                params.has_aperture = capture_result_has_aperture;
+                params.aperture = capture_result_aperture;
+                params.focal_length = qcfa_focal_length;
+                params.cache_dir = context.getCacheDir();
+                Log.d(TAG, "QCFA: copied " + width + "x" + height + " YUV in " + (System.currentTimeMillis() - time_s) + " ms, processing in background");
+                final Handler main_handler = new Handler(android.os.Looper.getMainLooper());
+                final int generation = qcfa_release_generation;
+                final PictureCallback picture_cb_at_capture = picture_cb;
+                try {
+                    qcfa_executor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            byte [] result = null;
+                            try {
+                                result = qcfaNv21ToJpeg(nv21, width, height, params);
+                            }
+                            catch(Throwable e) {
+                                // includes OutOfMemoryError: report as a failed photo rather than crashing the app
+                                Log.e(TAG, "QCFA: processing failed", e);
+                            }
+                            final byte [] jpeg = result;
+                            main_handler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    onQcfaJpegReady(jpeg, generation, picture_cb_at_capture);
+                                }
+                            });
+                        }
+                    });
+                }
+                catch(java.util.concurrent.RejectedExecutionException e) {
+                    Log.e(TAG, "QCFA: camera already released, dropping photo", e);
+                }
+                return;
+            }
             ByteBuffer buffer = image.getPlanes()[0].getBuffer();
             byte [] bytes = new byte[buffer.remaining()];
             if( MyDebug.LOG )
                 Log.d(TAG, "read " + bytes.length + " bytes");
             buffer.get(bytes);
             image.close();
+            handleStillImageBytes(bytes);
+        }
+
+        /** Called on the UI thread when background processing of a QCFA image has finished; jpeg is null if
+         *  processing failed.
+         */
+        private void onQcfaJpegReady(byte [] jpeg, int generation, PictureCallback picture_cb_at_capture) {
+            if( generation != qcfa_release_generation ) {
+                // camera was released (e.g., app paused) while processing: still save the photo, but don't report
+                // completion, as the application may have moved on to a new camera controller
+                Log.e(TAG, "QCFA: camera released during processing, saving photo without completing the capture");
+                if( jpeg != null && picture_cb_at_capture != null ) {
+                    try {
+                        picture_cb_at_capture.onPictureTaken(jpeg);
+                    }
+                    catch(RuntimeException e) {
+                        Log.e(TAG, "QCFA: failed to save photo after release", e);
+                    }
+                }
+                return;
+            }
+            if( jpeg == null ) {
+                ErrorCallback push_take_picture_error_cb;
+                synchronized( background_camera_lock ) {
+                    jpeg_todo = false;
+                    raw_todo = false;
+                    picture_cb = null;
+                    push_take_picture_error_cb = take_picture_error_cb;
+                    take_picture_error_cb = null;
+                }
+                if( push_take_picture_error_cb != null )
+                    push_take_picture_error_cb.onError();
+                return;
+            }
+            if( picture_cb == null || !jpeg_todo ) {
+                Log.e(TAG, "QCFA: photo no longer wanted, dropping it");
+                return;
+            }
+            handleStillImageBytes(jpeg);
+        }
+
+        /** Handles the bytes of a still image (JPEG); called on the UI thread.
+         */
+        private void handleStillImageBytes(byte [] bytes) {
+            List<byte []> single_burst_complete_images = null;
+            boolean call_takePhotoPartial = false;
+            boolean call_takePhotoCompleted = false;
 
             synchronized( background_camera_lock ) {
                 n_burst_taken++;
@@ -1462,6 +1580,8 @@ public class CameraController2 extends CameraController {
 
     @Override
     public void release() {
+        qcfa_release_generation++;
+        qcfa_executor.shutdown(); // queued QCFA processing still completes
         if( MyDebug.LOG )
             Log.d(TAG, "release: " + this);
         closeCaptureSession();
@@ -1588,6 +1708,11 @@ public class CameraController2 extends CameraController {
             imageReader = null;
             onImageAvailableListener = null;
         }
+        if( imageReaderQcfaBinning != null ) {
+            imageReaderQcfaBinning.close();
+            imageReaderQcfaBinning = null;
+        }
+        qcfa_active = false;
         if( imageReaderRaw != null ) {
             imageReaderRaw.close();
             imageReaderRaw = null;
@@ -2141,6 +2266,26 @@ public class CameraController2 extends CameraController {
                 if( MyDebug.LOG )
                     Log.d(TAG, "picture size: " + camera_size.getWidth() + " x " + camera_size.getHeight());
                 camera_features.picture_sizes.add(new CameraController.Size(camera_size.getWidth(), camera_size.getHeight()));
+            }
+        }
+        qcfa_full_size = detectQcfaFullSize(characteristics);
+        {
+            float [] focal_lengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+            qcfa_focal_length = focal_lengths != null && focal_lengths.length > 0 ? focal_lengths[0] : 0.0f;
+        }
+        if( qcfa_full_size != null ) {
+            boolean found = false;
+            for(CameraController.Size sz : camera_features.picture_sizes) {
+                if( sz.width == qcfa_full_size.getWidth() && sz.height == qcfa_full_size.getHeight() ) {
+                    found = true;
+                    break;
+                }
+            }
+            if( !found ) {
+                CameraController.Size size = new CameraController.Size(qcfa_full_size.getWidth(), qcfa_full_size.getHeight());
+                size.supports_burst = false;
+                camera_features.picture_sizes.add(size);
+                Log.d(TAG, "QCFA: added full-resolution picture size " + qcfa_full_size);
             }
         }
         // sizes are usually already sorted from high to low, but sort just in case
@@ -4090,6 +4235,26 @@ public class CameraController2 extends CameraController {
             throw new RuntimeException(); // throw as RuntimeException, as this is a programming error
         }
         // maxImages only needs to be 2, as we always read the JPEG data and close the image straight away in the imageReader
+        boolean is_qcfa_size = qcfa_full_size != null && picture_width == qcfa_full_size.getWidth() && picture_height == qcfa_full_size.getHeight();
+        qcfa_active = is_qcfa_size && !previewIsVideoMode;
+        if( qcfa_active ) {
+            imageReader = ImageReader.newInstance(picture_width, picture_height, ImageFormat.YUV_420_888, 2);
+            imageReaderQcfaBinning = ImageReader.newInstance(picture_width/2, picture_height/2, ImageFormat.YUV_420_888, 2);
+            imageReaderQcfaBinning.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                @Override
+                public void onImageAvailable(ImageReader reader) {
+                    Image image = reader.acquireLatestImage();
+                    if( image != null )
+                        image.close();
+                }
+            }, null);
+            Log.d(TAG, "QCFA: full-resolution YUV reader " + picture_width + "x" + picture_height + " + binning YUV reader " + (picture_width/2) + "x" + (picture_height/2));
+        }
+        else if( is_qcfa_size ) {
+            // photo snapshots in video mode: QCFA mode not supported, use the binning size
+            imageReader = ImageReader.newInstance(picture_width/2, picture_height/2, ImageFormat.JPEG, 2);
+        }
+        else
         imageReader = ImageReader.newInstance(picture_width, picture_height, Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && want_jpeg_r ? ImageFormat.JPEG_R : ImageFormat.JPEG, 2);
         //imageReader = ImageReader.newInstance(picture_width, picture_height, ImageFormat.YUV_420_888, 2);
         if( MyDebug.LOG ) {
@@ -4100,7 +4265,7 @@ public class CameraController2 extends CameraController {
         // If ever we want to change this on future, we should ensure that all image available listeners (JPEG+RAW) are
         // using the same handler/thread.
         imageReader.setOnImageAvailableListener(onImageAvailableListener = new OnImageAvailableListener(), null);
-        if( want_raw && raw_size != null && !previewIsVideoMode  ) {
+        if( want_raw && raw_size != null && !previewIsVideoMode && !qcfa_active ) {
             // unlike the JPEG imageReader, we can't read the data and close the image straight away, so we need to allow a larger
             // value for maxImages
             imageReaderRaw = ImageReader.newInstance(raw_size.getWidth(), raw_size.getHeight(), ImageFormat.RAW_SENSOR, max_raw_images);
@@ -5568,6 +5733,7 @@ public class CameraController2 extends CameraController {
 
             Surface preview_surface;
             List<Surface> surfaces;
+            final boolean qcfa_session = qcfa_active && video_recorder == null && !want_video_high_speed && imageReaderQcfaBinning != null && sessionType != SessionType.SESSIONTYPE_EXTENSION;
             synchronized( background_camera_lock ) {
                 preview_surface = getPreviewSurface();
                 if( video_recorder != null ) {
@@ -5583,6 +5749,9 @@ public class CameraController2 extends CameraController {
                     // future proofing - at the time of writing want_video_high_speed is only set when recording video,
                     // but if ever this is changed, can only support the preview_surface as a target
                     surfaces = Collections.singletonList(preview_surface);
+                }
+                else if( qcfa_session ) {
+                    surfaces = Arrays.asList(preview_surface, imageReader.getSurface(), imageReaderQcfaBinning.getSurface());
                 }
                 else if( imageReaderRaw != null ) {
                     surfaces = Arrays.asList(preview_surface, imageReader.getSurface(), imageReaderRaw.getSurface());
@@ -5732,12 +5901,14 @@ public class CameraController2 extends CameraController {
                 if( MyDebug.LOG )
                     Log.d(TAG, "create capture session");
                 try {
-                    if( ( cameraIdSPhysical != null || want_jpeg_r ) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ) {
+                    if( ( cameraIdSPhysical != null || want_jpeg_r || qcfa_session ) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ) {
                         List<OutputConfiguration> outputs = createOutputConfigurationList(surfaces, preview_surface);
                         /*camera.createCaptureSessionByOutputConfigurations(outputs,
                                 myStateCallback,
                                 handler);*/
-                        SessionConfiguration sessionConfiguration = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor, myStateCallback);
+                        if( qcfa_session )
+                            Log.d(TAG, "QCFA: creating session with operation mode " + QCFA_SESSION_OPERATION_MODE);
+                        SessionConfiguration sessionConfiguration = new SessionConfiguration(qcfa_session ? QCFA_SESSION_OPERATION_MODE : SessionConfiguration.SESSION_REGULAR, outputs, executor, myStateCallback);
                         launchCameraSession(wait_until_started, new CreateCaptureSessionFunction() {
                             @Override
                             public void call() throws CameraAccessException {
@@ -6366,7 +6537,16 @@ public class CameraController2 extends CameraController {
                 // using manual shutter speeds.)
                 //stillBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
                 //stillBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
-                if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && sessionType != SessionType.SESSIONTYPE_EXTENSION ) {
+                if( qcfa_active && !previewIsVideoMode ) {
+                    try {
+                        stillBuilder.set(new CaptureRequest.Key<>("xiaomi.remosaic.enabled", Boolean.class), true);
+                        Log.d(TAG, "QCFA: xiaomi.remosaic.enabled=true");
+                    }
+                    catch(IllegalArgumentException e) {
+                        Log.e(TAG, "QCFA: failed to set xiaomi.remosaic.enabled", e);
+                    }
+                }
+                else if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && sessionType != SessionType.SESSIONTYPE_EXTENSION ) {
                     // unclear why we wouldn't want to request ZSL
                     // this is also required to enable HDR+ on Google Pixel devices when using Camera2: https://opensource.google.com/projects/pixelvisualcorecamera
                     // but don't set for extension sessions (in theory it should be ignored, but just in case)
@@ -8840,5 +9020,383 @@ public class CameraController2 extends CameraController {
                 }
             }
         }
+    }
+
+    /** Returns the full-resolution Quad-CFA YUV size advertised through the Qualcomm vendor tags, for a
+     *  back-facing QCFA sensor, or null.
+     */
+    private static android.util.Size detectQcfaFullSize(CameraCharacteristics characteristics) {
+        try {
+            Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
+            if( facing == null || facing != CameraMetadata.LENS_FACING_BACK )
+                return null;
+            final String q = "org.codeaurora.qcamera3.quadra_cfa.";
+            Byte is_qcfa = characteristics.get(new CameraCharacteristics.Key<>(q + "is_qcfa_sensor", Byte.class));
+            if( is_qcfa == null || is_qcfa != 1 )
+                return null;
+            int [] configs = characteristics.get(new CameraCharacteristics.Key<>(q + "availableStreamConfigurations", int[].class));
+            if( configs == null )
+                return null;
+            android.util.Size best = null;
+            for(int i=0;i+3<configs.length;i+=4) {
+                // format, width, height, is_input
+                if( configs[i] == ImageFormat.YUV_420_888 && configs[i+3] == 0 ) {
+                    if( best == null || (long)configs[i+1]*configs[i+2] > (long)best.getWidth()*best.getHeight() )
+                        best = new android.util.Size(configs[i+1], configs[i+2]);
+                }
+            }
+            if( best != null )
+                Log.d(TAG, "QCFA: sensor supports full-resolution YUV " + best);
+            return best;
+        }
+        catch(IllegalArgumentException | NullPointerException e) {
+            // vendor tags not defined on this device
+            return null;
+        }
+    }
+
+    /** Settings and capture result values for processing a QCFA image, captured on the UI thread so that
+     *  the processing can run on a background thread.
+     */
+    private static class QcfaParams {
+        long timestamp_ms;
+        int jpeg_quality;
+        int rotation;
+        boolean has_exposure_time;
+        long exposure_time;
+        boolean has_iso;
+        int iso;
+        boolean has_aperture;
+        float aperture;
+        float focal_length;
+        java.io.File cache_dir;
+    }
+
+    /** Denoises full-resolution NV21 data and converts it to JPEG with Exif data. Safe to call on a background
+     *  thread: only uses its arguments.
+     */
+    private static byte [] qcfaNv21ToJpeg(byte [] nv21, int width, int height, QcfaParams params) {
+        long time_s = System.currentTimeMillis();
+        int threshold = qcfaDenoise(nv21, width, height);
+        long time_denoise = System.currentTimeMillis();
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(width*height/2);
+        new android.graphics.YuvImage(nv21, ImageFormat.NV21, width, height, null).compressToJpeg(new Rect(0, 0, width, height), params.jpeg_quality, out);
+        long time_compress = System.currentTimeMillis();
+        byte [] jpeg = out.toByteArray();
+        out = null;
+        byte [] result;
+        try {
+            result = addQcfaExif(jpeg, params);
+        }
+        catch(Exception e) {
+            Log.e(TAG, "QCFA: failed to write Exif, falling back to orientation only", e);
+            result = addExifOrientation(jpeg, params.rotation);
+        }
+        Log.d(TAG, "QCFA: converted " + width + "x" + height + " to " + result.length + " bytes of JPEG in background in " + (System.currentTimeMillis() - time_s) + " ms"
+                + " (denoise " + (time_denoise - time_s) + " threshold " + threshold
+                + ", jpeg " + (time_compress - time_denoise) + ", exif " + (System.currentTimeMillis() - time_compress) + ")");
+        return result;
+    }
+
+    /** Writes full Exif data (as a camera HAL would) into the JPEG, using a temporary file.
+     */
+    private static byte [] addQcfaExif(byte [] jpeg, QcfaParams params) throws java.io.IOException {
+        long timestamp_ms = params.timestamp_ms;
+        java.io.File file = new java.io.File(params.cache_dir, "qcfa_exif_" + timestamp_ms + ".jpg");
+        try {
+            try( java.io.FileOutputStream fos = new java.io.FileOutputStream(file) ) {
+                fos.write(jpeg);
+            }
+            androidx.exifinterface.media.ExifInterface exif = new androidx.exifinterface.media.ExifInterface(file.getAbsolutePath());
+            String datetime = new java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US).format(new java.util.Date(timestamp_ms));
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE, Build.MANUFACTURER);
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL, Build.MODEL);
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME, datetime);
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL, datetime);
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_DIGITIZED, datetime);
+            String subsec = String.format(java.util.Locale.US, "%03d", timestamp_ms % 1000);
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_SUBSEC_TIME, subsec);
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, subsec);
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, subsec);
+            int orientation;
+            switch( ((params.rotation % 360) + 360) % 360 ) {
+                case 90: orientation = androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90; break;
+                case 180: orientation = androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180; break;
+                case 270: orientation = androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270; break;
+                default: orientation = androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL; break;
+            }
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION, String.valueOf(orientation));
+            // values from the most recent capture result
+            if( params.has_exposure_time )
+                exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME,
+                        params.exposure_time >= 1000000000L ? String.valueOf(params.exposure_time/1.0e9) : "1/" + Math.max(1, Math.round(1.0e9/params.exposure_time)));
+            if( params.has_iso )
+                exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, String.valueOf(params.iso));
+            if( params.has_aperture )
+                exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_F_NUMBER, String.valueOf(params.aperture));
+            if( params.focal_length > 0.0f )
+                exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_FOCAL_LENGTH, Math.round(params.focal_length*1000) + "/1000");
+            exif.setAttribute(androidx.exifinterface.media.ExifInterface.TAG_WHITE_BALANCE, "0");
+            exif.saveAttributes();
+            byte [] result = new byte[(int)file.length()];
+            try( java.io.FileInputStream fis = new java.io.FileInputStream(file) ) {
+                int off = 0;
+                while( off < result.length ) {
+                    int n = fis.read(result, off, result.length - off);
+                    if( n < 0 )
+                        throw new java.io.IOException("unexpected end of file");
+                    off += n;
+                }
+            }
+            return result;
+        }
+        finally {
+            if( !file.delete() )
+                Log.e(TAG, "QCFA: failed to delete " + file);
+        }
+    }
+
+    /** Noise reduction for the full-resolution QCFA image, which the HAL hands over with very little
+     *  processing (MIUI Camera does this in its own algorithm engine). Luma: sigma filter (average of
+     *  the centre and 12 neighbours in a 5x5 window that lie within a threshold estimated from the image noise). Chroma: box blur.
+     *  Works in place on NV21 data. Returns the luma threshold used.
+     */
+    private static int qcfaDenoise(final byte [] nv21, final int width, final int height) {
+        long time_start = System.currentTimeMillis();
+        // estimate noise: median of |4*y - 4 neighbours| over every 4th row
+        int [] hist = new int[1024];
+        int count = 0;
+        for(int r=2;r<height-2;r+=4) {
+            int o = r*width;
+            for(int c=1;c<width-1;c+=2) {
+                int v = Math.abs(4*(nv21[o+c]&0xFF) - (nv21[o+c-width]&0xFF) - (nv21[o+c+width]&0xFF) - (nv21[o+c-1]&0xFF) - (nv21[o+c+1]&0xFF));
+                hist[Math.min(v, 1023)]++;
+                count++;
+            }
+        }
+        int median = 0;
+        for(int acc=0;median<1024;median++) {
+            acc += hist[median];
+            if( acc*2 >= count )
+                break;
+        }
+        final int threshold = Math.max(4, Math.min(40, (median*5+2)/4));
+
+        // luma: sigma filter over 13 taps (a 3x3 grid with spacing 2 plus the 4 direct neighbours, covering a 5x5
+        // window at about half the cost); rows are handed out in blocks so that fast and slow cores share the work
+        final byte [] y_out = new byte[width*height];
+        final int [] tap_dy = {-2,-2,-2, 0, 0, 2, 2, 2, -1, 1, 0, 0};
+        final int [] tap_dx = {-2, 0, 2,-2, 2,-2, 0, 2,  0, 0,-1, 1};
+        final int n_taps = tap_dy.length; // plus the centre pixel
+        final int block_rows = 32;
+        final java.util.concurrent.atomic.AtomicInteger next_block = new java.util.concurrent.atomic.AtomicInteger(0);
+        int n_threads = Math.max(1, Runtime.getRuntime().availableProcessors());
+        Thread [] threads = new Thread[n_threads];
+        for(int t=0;t<n_threads;t++) {
+            threads[t] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    int [] row_offset = new int[n_taps];
+                    int block;
+                    while( (block = next_block.getAndIncrement())*block_rows < height ) {
+                        int r0 = block*block_rows;
+                        int r1 = Math.min(height, r0 + block_rows);
+                        for(int r=r0;r<r1;r++) {
+                            int o = r*width;
+                            for(int k=0;k<n_taps;k++)
+                                row_offset[k] = Math.min(height-1, Math.max(0, r+tap_dy[k]))*width;
+                            for(int c=0;c<width;c++) {
+                                int centre = nv21[o+c]&0xFF;
+                                int sum = centre, n = 1;
+                                if( c >= 2 && c < width-2 ) {
+                                    for(int k=0;k<n_taps;k++) {
+                                        int v = nv21[row_offset[k]+c+tap_dx[k]]&0xFF;
+                                        int d = v - centre;
+                                        if( d <= threshold && d >= -threshold ) {
+                                            sum += v;
+                                            n++;
+                                        }
+                                    }
+                                }
+                                else {
+                                    for(int k=0;k<n_taps;k++) {
+                                        int v = nv21[row_offset[k]+Math.min(width-1, Math.max(0, c+tap_dx[k]))]&0xFF;
+                                        int d = v - centre;
+                                        if( d <= threshold && d >= -threshold ) {
+                                            sum += v;
+                                            n++;
+                                        }
+                                    }
+                                }
+                                y_out[o+c] = (byte)((sum + n/2)/n);
+                            }
+                        }
+                    }
+                }
+            });
+            threads[t].start();
+        }
+        boolean interrupted = false;
+        for(Thread thread : threads) {
+            while( true ) {
+                try {
+                    thread.join();
+                    break;
+                }
+                catch(InterruptedException e) {
+                    interrupted = true; // keep waiting, y_out must be complete
+                }
+            }
+        }
+        System.arraycopy(y_out, 0, nv21, 0, width*height);
+        long time_luma = System.currentTimeMillis();
+
+        // chroma: two passes of a separable box blur (radius 3 at chroma resolution) on each of V and U,
+        // the two channels in parallel
+        final int c_width = (width+1)/2, c_height = (height+1)/2;
+        Thread [] chroma_threads = new Thread[2];
+        for(int k=0;k<2;k++) {
+            final int base = width*height + k;
+            chroma_threads[k] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    int [] plane = new int[c_width*c_height];
+                    int [] tmp = new int[c_width*c_height];
+                    for(int i=0;i<plane.length;i++)
+                        plane[i] = nv21[base + 2*i]&0xFF;
+                    for(int pass=0;pass<2;pass++) {
+                        boxBlurH(plane, tmp, c_width, c_height, 3);
+                        boxBlurV(tmp, plane, c_width, c_height, 3);
+                    }
+                    for(int i=0;i<plane.length;i++)
+                        nv21[base + 2*i] = (byte)plane[i];
+                }
+            });
+            chroma_threads[k].start();
+        }
+        for(Thread thread : chroma_threads) {
+            while( true ) {
+                try {
+                    thread.join();
+                    break;
+                }
+                catch(InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        }
+        if( interrupted )
+            Thread.currentThread().interrupt();
+        Log.d(TAG, "QCFA: denoise luma " + (time_luma - time_start) + " ms, chroma " + (System.currentTimeMillis() - time_luma) + " ms");
+        return threshold;
+    }
+
+    private static void boxBlurH(int [] src, int [] dst, int w, int h, int r) {
+        int div = 2*r+1;
+        for(int y=0;y<h;y++) {
+            int o = y*w;
+            int sum = 0;
+            for(int i=-r;i<=r;i++)
+                sum += src[o + Math.min(w-1, Math.max(0, i))];
+            for(int x=0;x<w;x++) {
+                dst[o+x] = (sum + div/2)/div;
+                sum += src[o + Math.min(w-1, x+r+1)] - src[o + Math.max(0, x-r)];
+            }
+        }
+    }
+
+    private static void boxBlurV(int [] src, int [] dst, int w, int h, int r) {
+        // row-major traversal with running column sums, for cache-friendly memory access
+        int div = 2*r+1;
+        int [] sums = new int[w];
+        for(int i=-r;i<=r;i++) {
+            int o = Math.min(h-1, Math.max(0, i))*w;
+            for(int x=0;x<w;x++)
+                sums[x] += src[o+x];
+        }
+        for(int y=0;y<h;y++) {
+            int o = y*w;
+            int o_add = Math.min(h-1, y+r+1)*w;
+            int o_sub = Math.max(0, y-r)*w;
+            for(int x=0;x<w;x++) {
+                dst[o+x] = (sums[x] + div/2)/div;
+                sums[x] += src[o_add+x] - src[o_sub+x];
+            }
+        }
+    }
+
+    private static byte [] yuv420ToNv21(Image image) {
+        int width = image.getWidth();
+        int height = image.getHeight();
+        int c_width = (width+1)/2;
+        int c_height = (height+1)/2;
+        byte [] out = new byte[width*height + 2*c_width*c_height];
+        Image.Plane [] planes = image.getPlanes();
+        int pos = 0;
+        ByteBuffer y = planes[0].getBuffer();
+        int y_row = planes[0].getRowStride();
+        int y_pix = planes[0].getPixelStride();
+        byte [] row = new byte[Math.max(y_row, Math.max(planes[1].getRowStride(), planes[2].getRowStride()))];
+        for(int r=0;r<height;r++) {
+            if( y_pix == 1 ) {
+                y.position(r*y_row);
+                y.get(out, pos, width);
+                pos += width;
+            }
+            else {
+                int len = Math.min(y_row, y.limit() - r*y_row);
+                y.position(r*y_row);
+                y.get(row, 0, len);
+                for(int c=0;c<width;c++)
+                    out[pos++] = row[c*y_pix];
+            }
+        }
+        ByteBuffer u = planes[1].getBuffer();
+        ByteBuffer v = planes[2].getBuffer();
+        int u_row = planes[1].getRowStride(), u_pix = planes[1].getPixelStride();
+        int v_row = planes[2].getRowStride(), v_pix = planes[2].getPixelStride();
+        byte [] u_bytes = new byte[u_row];
+        byte [] v_bytes = new byte[v_row];
+        for(int r=0;r<c_height;r++) {
+            int u_len = Math.min(u_row, u.limit() - r*u_row);
+            u.position(r*u_row);
+            u.get(u_bytes, 0, u_len);
+            int v_len = Math.min(v_row, v.limit() - r*v_row);
+            v.position(r*v_row);
+            v.get(v_bytes, 0, v_len);
+            // NV21 is V then U; but in Xiaomi's QCFA usecase on vayu the HAL's buffer has the chroma
+            // planes swapped compared with what Image.getPlanes() reports (verified against a normal 12MP
+            // capture of the same scene), so planes[1] holds Cr and planes[2] holds Cb
+            for(int c=0;c<c_width;c++) {
+                out[pos++] = u_bytes[c*u_pix];
+                out[pos++] = v_bytes[c*v_pix];
+            }
+        }
+        return out;
+    }
+
+    /** Inserts a minimal EXIF APP1 segment with the orientation tag directly after the JPEG SOI marker.
+     */
+    private static byte [] addExifOrientation(byte [] jpeg, int rotation) {
+        int orientation;
+        switch( ((rotation % 360) + 360) % 360 ) {
+            case 90: orientation = 6; break;
+            case 180: orientation = 3; break;
+            case 270: orientation = 8; break;
+            default: orientation = 1; break;
+        }
+        byte [] app1 = new byte[] {
+                (byte)0xFF, (byte)0xE1, 0x00, 34,
+                'E', 'x', 'i', 'f', 0, 0,
+                'M', 'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08,
+                0x00, 0x01,
+                0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, (byte)orientation, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00
+        };
+        byte [] result = new byte[jpeg.length + app1.length];
+        System.arraycopy(jpeg, 0, result, 0, 2);
+        System.arraycopy(app1, 0, result, 2, app1.length);
+        System.arraycopy(jpeg, 2, result, 2 + app1.length, jpeg.length - 2);
+        return result;
     }
 }

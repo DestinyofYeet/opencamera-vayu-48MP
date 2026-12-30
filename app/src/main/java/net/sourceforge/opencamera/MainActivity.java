@@ -963,14 +963,19 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         }
 
         //test_force_supports_camera2 = true; // test
+        if( !supports_camera2 ) {
+            // QCFA build: the 48MP mode is only implemented for Camera2, and Camera2 works on devices such as the
+            // Poco X3 Pro even though none of their cameras report at least LIMITED, so always allow Camera2
+            Log.d(TAG, "QCFA build: allowing Camera2 although no camera reports at least LIMITED");
+            supports_camera2 = true;
+        }
         if( test_force_supports_camera2 ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "forcing supports_camera2");
             supports_camera2 = true;
         }
 
-        if( MyDebug.LOG )
-            Log.d(TAG, "supports_camera2? " + supports_camera2);
+        Log.d(TAG, "supports_camera2? " + supports_camera2);
 
         // handle the switch from a boolean preference_use_camera2 to String preference_camera_api
         // that occurred in v1.48
